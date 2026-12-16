@@ -14,6 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from rag.chunking import SemanticChunker  # noqa: E402
 from rag.config import Settings  # noqa: E402
 from rag.pipeline import IngestionPipeline, RAGPipeline  # noqa: E402
+from rag.retrieval import HybridRetriever  # noqa: E402
 from rag.store import VectorStore  # noqa: E402
 from benchmark import evaluate_retrieval  # noqa: E402
 from types import SimpleNamespace
@@ -251,6 +252,174 @@ def test_precision_recall_mrr_no_relevant_results():
     assert metrics["precision_at_5"] == 0.0
     assert metrics["recall_at_5"] == 0.0
     assert metrics["mrr_at_5"] == 0.0
+
+def test_cross_encoder_reranking_changes_order_and_preserves_scores():
+    """Verify reranking changes result order without losing fusion scores."""
+
+    class FakeReranker:
+        def __init__(self):
+            self.calls = 0
+
+        def score(self, query, texts):
+            self.calls += 1
+
+            # Give later candidates higher scores.
+            return [float(i) for i in range(len(texts))]
+
+    with tempfile.TemporaryDirectory() as d:
+        settings = replace(
+            make_settings(Path(d)),
+            reranker_top_n=20,
+        )
+
+        store = VectorStore(settings.index_dir, DIM)
+
+        try:
+            client = FakeClient()
+            ingestion = IngestionPipeline(store, client, settings)
+
+            sample_file = (
+                Path(__file__).resolve().parent.parent
+                / "data/sample/rag_overview.md"
+            )
+
+            result = ingestion.ingest_path(
+                sample_file,
+                progress=lambda *_: None,
+            )
+
+            assert result.status == "ingested"
+
+            fake_reranker = FakeReranker()
+
+            retriever = HybridRetriever(
+                store,
+                client,
+                settings,
+                reranker=fake_reranker,
+            )
+
+            top_k = store.stats()["chunks"]
+
+            # First retrieve without reranking.
+            original_hits = retriever.retrieve(
+                "FAISS hybrid retrieval and ranking",
+                top_k=top_k,
+                rerank=False,
+            )
+
+            assert len(original_hits) >= 2
+            assert fake_reranker.calls == 0
+
+            original_scores = {
+                hit.chunk.id: hit.score
+                for hit in original_hits
+            }
+
+            # Retrieve with reranking.
+            reranked_hits = retriever.retrieve(
+                "FAISS hybrid retrieval and ranking",
+                top_k=top_k,
+                rerank=True,
+            )
+
+            assert fake_reranker.calls == 1
+            assert len(reranked_hits) == len(original_hits)
+
+            # The order should change.
+            assert (
+                reranked_hits[0].chunk.id
+                != original_hits[0].chunk.id
+            )
+
+            # Reranking scores should be present.
+            assert all(
+                hit.rerank_score is not None
+                for hit in reranked_hits
+            )
+
+            # Results should be sorted by reranking score.
+            rerank_scores = [
+                hit.rerank_score
+                for hit in reranked_hits
+            ]
+
+            assert rerank_scores == sorted(
+                rerank_scores,
+                reverse=True,
+            )
+
+            # Original fusion scores must remain unchanged.
+            for hit in reranked_hits:
+                assert hit.score == original_scores[hit.chunk.id]
+
+            # Serialized results should expose rerank_score.
+            serialized = reranked_hits[0].to_dict(1)
+
+            assert "rerank_score" in serialized
+
+        finally:
+            store.close()
+
+
+def test_cross_encoder_disabled_does_not_call_reranker():
+    """Verify disabled reranking never invokes the Cross-Encoder."""
+
+    class FakeReranker:
+        def __init__(self):
+            self.calls = 0
+
+        def score(self, query, texts):
+            self.calls += 1
+            return [1.0] * len(texts)
+
+    with tempfile.TemporaryDirectory() as d:
+        settings = make_settings(Path(d))
+
+        store = VectorStore(settings.index_dir, DIM)
+
+        try:
+            client = FakeClient()
+            ingestion = IngestionPipeline(store, client, settings)
+
+            sample_file = (
+                Path(__file__).resolve().parent.parent
+                / "data/sample/rag_overview.md"
+            )
+
+            result = ingestion.ingest_path(
+                sample_file,
+                progress=lambda *_: None,
+            )
+
+            assert result.status == "ingested"
+
+            fake_reranker = FakeReranker()
+
+            retriever = HybridRetriever(
+                store,
+                client,
+                settings,
+                reranker=fake_reranker,
+            )
+
+            hits = retriever.retrieve(
+                "FAISS vector search",
+                top_k=3,
+                rerank=False,
+            )
+
+            assert hits
+            assert fake_reranker.calls == 0
+
+            assert all(
+                hit.rerank_score is None
+                for hit in hits
+            )
+
+        finally:
+            store.close()
+
 
 
 if __name__ == "__main__":

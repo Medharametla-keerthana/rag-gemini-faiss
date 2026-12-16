@@ -27,7 +27,7 @@ from pathlib import Path
 from rag.config import Settings, BASE_DIR
 from rag.gemini_client import GeminiClient
 from rag.pipeline import IngestionPipeline
-from rag.retrieval import HybridRetriever
+from rag.retrieval import CrossEncoderReranker, HybridRetriever
 from rag.store import VectorStore
 
 
@@ -327,6 +327,16 @@ def run_benchmark(
 
     client = GeminiClient(base_settings)
 
+    # Create one shared Cross-Encoder wrapper for all strategies.
+    # Its model is loaded lazily on the first reranking request.
+    # This avoids loading the same model five separate times.
+    shared_reranker = None
+
+    if base_settings.reranker_enabled:
+        shared_reranker = CrossEncoderReranker(
+            base_settings.reranker_model
+        )
+
     summary_rows = []
     detail_rows = []
 
@@ -426,6 +436,7 @@ def run_benchmark(
                     store,
                     client,
                     settings,
+                    reranker=shared_reranker,
                 )
 
                 keyword_hits = 0
@@ -754,11 +765,17 @@ def main() -> None:
         f"Document: {document.name}"
     )
 
-    print(
-        f"Retrieval: Hybrid FAISS + BM25, top-{TOP_K}"
+    settings = Settings.from_env()
+
+    retrieval_mode = (
+        "Hybrid FAISS + BM25 + Cross-Encoder reranking"
+        if settings.reranker_enabled
+        else "Hybrid FAISS + BM25"
     )
 
-    settings = Settings.from_env()
+    print(
+        f"Retrieval: {retrieval_mode}, top-{TOP_K}"
+    )
 
     run_benchmark(
         document=document,
